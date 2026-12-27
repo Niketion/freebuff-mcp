@@ -7,6 +7,27 @@ import { BackendCapabilities, BackendEventInput, BackendSession, BackendTurnResu
 
 const TEST_COMMAND = /\b(npm|pnpm|yarn|bun)\s+(run\s+)?test\b|\bpytest\b|\bgo\s+test\b|\bcargo\s+test\b/i;
 
+function parseOptionalTimeoutEnv(names: string[], fallbackMs: number, minMs: number): number {
+  for (const name of names) {
+    const raw = process.env[name]?.trim();
+    if (!raw) continue;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed)) continue;
+    if (parsed <= 0) return 0;
+    return Math.max(minMs, Math.floor(parsed));
+  }
+  return fallbackMs;
+}
+
+function parseAckTimeoutEnv(name: string, fallbackMs: number): number | undefined {
+  const raw = process.env[name]?.trim();
+  if (!raw) return fallbackMs;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return fallbackMs;
+  if (parsed <= 0) return undefined;
+  return Math.max(5_000, Math.floor(parsed));
+}
+
 interface PendingTurn {
   text: string;
   startedAt: number;
@@ -183,11 +204,24 @@ export class CliBackend implements FreebuffBackend {
       // label an unacknowledged prompt as user input; report the ambiguity as
       // a failed/unconfirmed submission so callers can act on it.
       let turnEnd;
+      // Default to 0 (no forced 15-minute wall-clock timeout while the CLI is actively working).
+      // Optional sliding inactivity timeout can still be enabled via FREEBUFF_CLI_IDLE_TIMEOUT_MS / FREEBUFF_CLI_TURN_TIMEOUT_MS.
+      const idleTimeoutMs = parseOptionalTimeoutEnv(['FREEBUFF_CLI_IDLE_TIMEOUT_MS', 'FREEBUFF_CLI_TURN_TIMEOUT_MS'], 0, 5_000);
+      const ackTimeoutMs = parseAckTimeoutEnv('FREEBUFF_CLI_ACK_TIMEOUT_MS', 60_000);
       try {
         turnEnd = activeConvId
-          ? await waitForCliTurnEnd(session.cwd, activeConvId, baseline, signal, 15 * 60_000, () => {
-            return this.readSubmissionTail(session.id, outputBefore);
-          })
+          ? await waitForCliTurnEnd(
+            session.cwd,
+            activeConvId,
+            baseline,
+            signal,
+            idleTimeoutMs,
+            () => this.readSubmissionTail(session.id, outputBefore),
+            ackTimeoutMs,
+            () => {
+              try { return this.manager.snapshot(session.id).exited; } catch { return false; }
+            },
+          )
           : await this.waitForCliSubmissionWithoutConversation(session.id, signal);
       } finally {
         await streamer.stopAndFlush();

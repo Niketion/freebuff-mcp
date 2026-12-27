@@ -303,7 +303,10 @@ export class SessionManager {
         } else if (result.state === 'cancelled') {
           setState('cancelled', { backendTurnId: result.backendTurnId });
         } else if (result.state === 'waiting_for_user') {
-          setState('waiting_for_user', { backendTurnId: result.backendTurnId });
+          setState('waiting_for_user', {
+            backendTurnId: result.backendTurnId,
+            ...(result.error ? { error: result.error } : {}),
+          });
         } else if (result.state === 'rate_limited') {
           setState('rate_limited', { error: result.error ?? 'Freebuff is rate-limited or at capacity.', backendTurnId: result.backendTurnId });
         } else {

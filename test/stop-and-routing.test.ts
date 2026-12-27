@@ -308,3 +308,44 @@ test('capabilities: CompositeBackend aggregates CLI fallback when Desktop is rea
   assert.ok(caps.notes.some((n) => n.includes('CLI')), 'notes mention CLI fallback');
   await desktop.dispose();
 });
+
+test('waiting_for_user preserves backend error and stop_thread clears activeTurnId', async () => {
+  let stopCalls = 0;
+  let sendCount = 0;
+  const backend = {
+    kind: 'cli' as const,
+    probe: async () => ({
+      backend: 'cli' as const, connection: 'cli_ready' as const, authorization: 'write_authorized' as const,
+      liveProgress: 'unavailable' as const, canCreateSession: true, canSendMessage: true, canStop: true,
+      canResume: false, canSetModel: true, canSetReasoning: true, notes: [],
+    }),
+    createSession: async ({ cwd }: { cwd: string }) => ({ id: 'c-wait', backend: 'cli' as const, backendSessionId: 'conv-wait', cwd }),
+    sendMessage: async () => {
+      sendCount += 1;
+      if (sendCount === 1) {
+        return { state: 'waiting_for_user' as const, backendTurnId: 'conv-wait', error: 'The CLI turn outcome is unconfirmed: timeout.' };
+      }
+      return { state: 'completed' as const, backendTurnId: 'conv-wait', result: { output: 'ok' } };
+    },
+    stop: async () => { stopCalls += 1; },
+    dispose: () => undefined,
+  } as unknown as CompositeBackend;
+  const sessions = new SessionManager(backend as unknown as FreebuffBackend);
+  const turns = new TurnManager(sessions);
+  const server = createV2ServerFromAdapter({ backend, sessions, turns });
+
+  const session = await sessions.createSession({ cwd: '/tmp/p' });
+  const first = await turns.startTurn(session.id, { text: 'first' });
+  assert.equal(first.state, 'waiting_for_user');
+  assert.match(first.error ?? '', /unconfirmed/i, 'waiting_for_user keeps the backend error');
+
+  // stop_thread must cancel the waiting turn and clear activeTurnId so the session is reusable.
+  const stopRes = await toolOf(server, 'stop_thread').handler({ sessionId: session.id }, ctx);
+  assert.equal(stopRes.structuredContent?.ok, true);
+  assert.equal(stopCalls, 1);
+  assert.equal(sessions.getSession(session.id)?.activeTurnId, undefined);
+  assert.equal(sessions.getSession(session.id)?.state, 'ready');
+
+  const second = await turns.startTurn(session.id, { text: 'second' });
+  assert.equal(second.state, 'completed');
+});

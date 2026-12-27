@@ -528,3 +528,92 @@ test('cli reads: conversations resolve through their owning project root', async
     assert.equal(threadA.firstPrompt, 'prompt A');
   });
 });
+
+test('cli completion: fails fast with startup timeout when stuck on Starting your model session', async () => {
+  await withHome(async (home) => {
+    const cwd = path.join(home, 'proj');
+    const conv = 'conv-startup-stall';
+    await makeConv(home, cwd, conv, { messages: [{ msg: 'Enhanced CLI fingerprint generated successfully' }] });
+    const baseline = await readCliTurnMarkers(cwd, conv);
+    const started = Date.now();
+    const end = await waitForCliTurnEnd(
+      cwd,
+      conv,
+      baseline,
+      undefined,
+      10_000,
+      () => '\x1b[38;2;241;245;249mStarting your model session… Your message is saved.',
+      600,
+    );
+    assert.equal(end.state, 'failed');
+    assert.equal(end.proven, true);
+    assert.match(end.error ?? '', /FREEBUFF_CLI_STARTUP_TIMEOUT/);
+    assert.ok(Date.now() - started < 5_000, 'failed fast instead of waiting for full turn timeout');
+  });
+});
+
+test('cli completion: fails fast with ack timeout when no log or run-state progress occurs', async () => {
+  await withHome(async (home) => {
+    const cwd = path.join(home, 'proj');
+    const conv = 'conv-ack-stall';
+    await makeConv(home, cwd, conv, { messages: [userMsg] });
+    const baseline = await readCliTurnMarkers(cwd, conv);
+    const end = await waitForCliTurnEnd(cwd, conv, baseline, undefined, 10_000, () => 'idle prompt', 600);
+    assert.equal(end.state, 'failed');
+    assert.equal(end.proven, true);
+    assert.match(end.error ?? '', /FREEBUFF_CLI_ACK_TIMEOUT/);
+  });
+});
+
+test('cli completion: ack timeout does not fire once post-submit log progress is observed', async () => {
+  await withHome(async (home) => {
+    const cwd = path.join(home, 'proj');
+    const conv = 'conv-ack-progress';
+    const dir = await makeConv(home, cwd, conv, { messages: [userMsg] });
+    const baseline = await readCliTurnMarkers(cwd, conv);
+    const waiting = waitForCliTurnEnd(cwd, conv, baseline, undefined, 5_000, () => '', 600);
+    // Emit post-submit log progress before ackTimeoutMs, then complete after ackTimeoutMs.
+    await new Promise((r) => setTimeout(r, 200));
+    await fs.appendFile(path.join(dir, 'log.jsonl'), `${JSON.stringify({ msg: 'Start agent step 1' })}\n`, 'utf8');
+    await new Promise((r) => setTimeout(r, 900));
+    await fs.appendFile(path.join(dir, 'log.jsonl'), `${JSON.stringify({ message: 'Main prompt finished' })}\n`, 'utf8');
+    const end = await waiting;
+    assert.equal(end.state, 'completed');
+    assert.equal(end.proven, true);
+  });
+});
+
+test('cli completion: active store progress resets sliding timeout instead of cutting off a working turn', async () => {
+  await withHome(async (home) => {
+    const cwd = path.join(home, 'proj');
+    const conv = 'conv-sliding-timeout';
+    const dir = await makeConv(home, cwd, conv, { messages: [userMsg] });
+    const baseline = await readCliTurnMarkers(cwd, conv);
+    // Timeout is 1000ms, but we keep appending progress every 500ms for >1500ms total.
+    const waiting = waitForCliTurnEnd(cwd, conv, baseline, undefined, 1_000);
+    await new Promise((r) => setTimeout(r, 500));
+    await fs.appendFile(path.join(dir, 'log.jsonl'), `${JSON.stringify({ msg: 'step 1' })}\n`, 'utf8');
+    await new Promise((r) => setTimeout(r, 500));
+    await fs.appendFile(path.join(dir, 'log.jsonl'), `${JSON.stringify({ msg: 'step 2' })}\n`, 'utf8');
+    await new Promise((r) => setTimeout(r, 500));
+    await fs.appendFile(path.join(dir, 'log.jsonl'), `${JSON.stringify({ message: 'Main prompt finished' })}\n`, 'utf8');
+    const end = await waiting;
+    assert.equal(end.state, 'completed');
+    assert.equal(end.proven, true);
+  });
+});
+
+test('cli completion: unlimited timeout (0) still fails promptly if the CLI process exits', async () => {
+  await withHome(async (home) => {
+    const cwd = path.join(home, 'proj');
+    const conv = 'conv-unlimited-exit';
+    await makeConv(home, cwd, conv, { messages: [userMsg] });
+    const baseline = await readCliTurnMarkers(cwd, conv);
+    let exited = false;
+    setTimeout(() => { exited = true; }, 250);
+    const end = await waitForCliTurnEnd(cwd, conv, baseline, undefined, 0, () => '', undefined, () => exited);
+    assert.equal(end.state, 'failed');
+    assert.equal(end.proven, true);
+    assert.match(end.error ?? '', /exited before completing/i);
+  });
+});

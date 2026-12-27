@@ -448,29 +448,61 @@ async function sleepInterruptible(ms: number, signal?: AbortSignal): Promise<voi
  * - Timeout returns unproven `waiting_for_user`, never `completed`.
  * - Abort returns `cancelled`, never `completed`.
  */
+const CLI_STARTING_SESSION = /Starting your model session/i;
+
 export async function waitForCliTurnEnd(
   cwd: string,
   conversationId: string,
   baseline: CliTurnMarkers,
   signal?: AbortSignal,
   timeoutMs = 15 * 60_000,
-  getPtyOutput?: () => string
+  getPtyOutput?: () => string,
+  ackTimeoutMs?: number,
+  isExited?: () => boolean,
 ): Promise<CliTurnEnd> {
-  const deadline = Date.now() + Math.max(1_000, timeoutMs);
+  const now = Date.now();
+  const slidingTimeoutMs = timeoutMs > 0 ? Math.max(1_000, timeoutMs) : undefined;
+  let deadline = slidingTimeoutMs !== undefined ? now + slidingTimeoutMs : undefined;
+  const ackDeadline = ackTimeoutMs !== undefined && ackTimeoutMs > 0
+    ? now + Math.max(500, ackTimeoutMs)
+    : undefined;
   let sawActive = false;
+  let sawProgress = false;
+  let lastLogSize = baseline.logBytes;
+  let lastLogMtimeMs = baseline.logMtimeMs;
+  let lastRunStateMtimeMs = baseline.runStateMtimeMs;
+  let lastChatSize = -1;
+  let lastChatMtimeMs = -1;
   for (;;) {
     if (signal?.aborted) return { state: 'cancelled', proven: true };
-    const rateLimit = detectCliRateLimit(getPtyOutput?.() ?? '');
+    const ptyOutput = getPtyOutput?.() ?? '';
+    const rateLimit = detectCliRateLimit(ptyOutput);
     if (rateLimit) return { state: 'rate_limited', proven: true, error: rateLimit };
-    if (Date.now() >= deadline) {
+    if (isExited?.()) {
       return {
-        state: 'waiting_for_user',
-        proven: false,
-        error: 'The CLI turn outcome is unconfirmed: no terminal store transition was observed before the timeout. Poll get_thread/get_turn for the final state instead of assuming completion.',
+        state: 'failed',
+        proven: true,
+        error: 'Freebuff CLI exited before completing the turn.',
       };
     }
     const dir = await findChatDir(cwd, conversationId);
     if (!dir) {
+      if (deadline !== undefined && Date.now() >= deadline) {
+        return {
+          state: 'waiting_for_user',
+          proven: false,
+          error: 'The CLI turn outcome is unconfirmed: no terminal store transition was observed before the inactivity timeout. Poll get_thread/get_turn for the final state instead of assuming completion.',
+        };
+      }
+      if (!sawProgress && ackDeadline !== undefined && Date.now() >= ackDeadline) {
+        return {
+          state: 'failed',
+          proven: true,
+          error: CLI_STARTING_SESSION.test(ptyOutput)
+            ? 'FREEBUFF_CLI_STARTUP_TIMEOUT: Freebuff CLI remained stuck on "Starting your model session…" without creating or starting the turn. Stop the session or retry.'
+            : 'FREEBUFF_CLI_ACK_TIMEOUT: Freebuff CLI did not acknowledge or start the submitted prompt before the startup timeout.',
+        };
+      }
       await sleepInterruptible(500, signal);
       continue;
     }
@@ -489,15 +521,34 @@ export async function waitForCliTurnEnd(
         error: 'Freebuff CLI failed to start the agent run (startAgentRun request failed). Check network connectivity or retry.',
       };
     }
-    const [runStateStat, logStat] = await Promise.all([
+    const [runStateStat, logStat, chatStat] = await Promise.all([
       fs.stat(path.join(dir, 'run-state.json')).catch(() => null),
       fs.stat(path.join(dir, 'log.jsonl')).catch(() => null),
+      fs.stat(path.join(dir, 'chat-messages.json')).catch(() => null),
     ]);
     // Post-submit movement: anything the turn itself wrote after our markers.
     const progressed =
       (logStat?.size ?? 0) > baseline.logBytes ||
       (logStat?.mtimeMs ?? 0) > baseline.logMtimeMs ||
       (runStateStat?.mtimeMs ?? 0) > baseline.runStateMtimeMs;
+    const chatChanged = chatStat !== null && lastChatMtimeMs >= 0 && (
+      chatStat.size !== lastChatSize || chatStat.mtimeMs > lastChatMtimeMs
+    );
+    if (chatStat) {
+      lastChatSize = chatStat.size;
+      lastChatMtimeMs = chatStat.mtimeMs;
+    }
+    const storeAdvanced =
+      (logStat?.size ?? 0) > lastLogSize ||
+      (logStat?.mtimeMs ?? 0) > lastLogMtimeMs ||
+      (runStateStat?.mtimeMs ?? 0) > lastRunStateMtimeMs ||
+      chatChanged;
+    if (storeAdvanced) {
+      lastLogSize = Math.max(lastLogSize, logStat?.size ?? 0);
+      lastLogMtimeMs = Math.max(lastLogMtimeMs, logStat?.mtimeMs ?? 0);
+      lastRunStateMtimeMs = Math.max(lastRunStateMtimeMs, runStateStat?.mtimeMs ?? 0);
+      if (slidingTimeoutMs !== undefined) deadline = Date.now() + slidingTimeoutMs;
+    }
     const currentAssistantSentAt = assistantLastMessageSentAt(state);
     const freshAssistantMessage = currentAssistantSentAt !== undefined && (
       baseline.assistantSentAtMs !== undefined
@@ -510,7 +561,21 @@ export async function waitForCliTurnEnd(
         : latestAssistantMessageFromLog(await readCliLogText(cwd, conversationId, baseline.logBytes, baseline.logMtimeMs)) ?? cliAssistantMessage(state);
       return { state: 'completed', proven: true, ...(assistantMessage ? { assistantMessage } : {}) };
     }
-    if (turnState && CLI_ACTIVE_STATES.has(turnState)) sawActive = true;
+    if (progressed) sawProgress = true;
+    if (turnState && CLI_ACTIVE_STATES.has(turnState)) {
+      sawActive = true;
+      sawProgress = true;
+    }
+    if (!sawProgress && ackDeadline !== undefined && Date.now() >= ackDeadline) {
+      const cleanPty = ptyOutput.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
+      return {
+        state: 'failed',
+        proven: true,
+        error: CLI_STARTING_SESSION.test(cleanPty)
+          ? 'FREEBUFF_CLI_STARTUP_TIMEOUT: Freebuff CLI remained stuck on "Starting your model session…" without starting the turn. Stop the session or retry.'
+          : 'FREEBUFF_CLI_ACK_TIMEOUT: Freebuff CLI did not acknowledge or start the submitted prompt before the startup timeout (no log or run-state progress).',
+      };
+    }
     if (turnState && CLI_FAILED_STATES.has(turnState) && (progressed || sawActive)) {
       return { state: 'failed', proven: true, error: 'The Freebuff CLI reported a failure outcome.' };
     }
@@ -523,6 +588,13 @@ export async function waitForCliTurnEnd(
     }
     if (turnState && CLI_DONE_STATES.has(turnState) && (progressed || sawActive)) {
       return { state: 'completed', proven: true };
+    }
+    if (deadline !== undefined && Date.now() >= deadline) {
+      return {
+        state: 'waiting_for_user',
+        proven: false,
+        error: 'The CLI turn outcome is unconfirmed: no terminal store transition was observed before the inactivity timeout. Poll get_thread/get_turn for the final state instead of assuming completion.',
+      };
     }
     await sleepInterruptible(1_000, signal);
   }
@@ -614,7 +686,10 @@ export class CliPtyManager {
     // Capture completion markers before writing any prompt text. Some PTY
     // implementations can turn embedded line breaks into submit key events.
     state.term.write(`\x1b[200~${clean}\x1b[201~`);
-    await new Promise<void>((resolve) => setTimeout(resolve, 50));
+    const pasteSettleMs = this.inputPlatform === 'win32'
+      ? Math.min(500, 80 + Math.floor(clean.length / 25))
+      : 50;
+    await new Promise<void>((resolve) => setTimeout(resolve, pasteSettleMs));
     state.term.write('\r');
     return { id: session.id, conversationId: state.conversationId, pid: state.term.pid, output: state.output, screenText: state.screen.text(), exited: state.exited, exitCode: state.exitCode };
   }

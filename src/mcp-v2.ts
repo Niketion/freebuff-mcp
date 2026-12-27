@@ -440,7 +440,14 @@ export function createV2ServerFromAdapter(adapter: V2Adapter): McpServer {
     const session = args.sessionId
       ? adapter.sessions.getSession(assertSafeId(args.sessionId))
       : await findSessionByBackendId(adapter, assertSafeId(args.threadId));
-    if (session) { await adapter.backend.stop(adapter.sessions.toBackendSession(session)); return { ok: true }; }
+    if (session) {
+      if (session.activeTurnId) {
+        await adapter.turns.cancelTurn(session.id, session.activeTurnId);
+      } else {
+        await adapter.backend.stop(adapter.sessions.toBackendSession(session));
+      }
+      return { ok: true };
+    }
     throw new BridgeError(ErrorCodes.SESSION_NOT_FOUND, 'Stopping requires a bridge session created through start_thread.', 'Call start_thread with the conversation id, then stop_turn.');
   }), { idempotentHint: true });
 
